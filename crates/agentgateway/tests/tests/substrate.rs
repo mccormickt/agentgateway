@@ -26,6 +26,17 @@ fn substrate_control_api_wire_tags() {
 	assert_eq!(status.state, ActorState::Running as i32);
 	assert!(status.worker_assignment.is_some());
 
+	// WorkerAssignment.worker_spiffe_id is field 10 (wire tag 0x52 = (10 << 3) | 2).
+	let assignment = protos::ateapi::WorkerAssignment {
+		worker_pod_ips: vec!["10.0.0.1".into()],
+		worker_spiffe_id: "spiffe://cluster.local/ns/ate-system/sa/ateworker".into(),
+	};
+	let encoded = prost::Message::encode_to_vec(&assignment);
+	let decoded =
+		<protos::ateapi::WorkerAssignment as prost::Message>::decode(encoded.as_slice()).unwrap();
+	assert_eq!(decoded.worker_spiffe_id, assignment.worker_spiffe_id);
+	assert!(encoded.windows(1).any(|b| b == [0x52]));
+
 	let request = protos::ateapi::MintActorJwtRequest {
 		actor: Some(protos::ateapi::ObjectRef {
 			atespace: "a".into(),
@@ -220,6 +231,7 @@ impl ateapimock::Handler for IngressHandler {
 					state: 0,
 					worker_assignment: Some(protos::ateapi::WorkerAssignment {
 						worker_pod_ips: vec![self.pod_ip.clone()],
+						worker_spiffe_id: "spiffe://cluster.local/ns/ate-system/sa/ateworker".to_owned(),
 					}),
 				}),
 			}),
@@ -288,6 +300,7 @@ impl ateapimock::Handler for SelectiveParkingHandler {
 					state: 0,
 					worker_assignment: Some(protos::ateapi::WorkerAssignment {
 						worker_pod_ips: vec![self.pod_ip.clone()],
+						worker_spiffe_id: "spiffe://cluster.local/ns/ate-system/sa/ateworker".to_owned(),
 					}),
 				}),
 			}),
@@ -321,6 +334,7 @@ impl ateapimock::Handler for ParkingHandler {
 					state: 0,
 					worker_assignment: Some(protos::ateapi::WorkerAssignment {
 						worker_pod_ips: vec![self.pod_ip.clone()],
+						worker_spiffe_id: "spiffe://cluster.local/ns/ate-system/sa/ateworker".to_owned(),
 					}),
 				}),
 				..Default::default()
