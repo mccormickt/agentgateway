@@ -1639,6 +1639,673 @@ async fn actor_ingress_uses_backend_tunnel_for_connect() {
 	atunnel.abort();
 }
 
+#[derive(Clone)]
+struct CustomSpiffeIngressHandler {
+	pod_ip: String,
+	worker_spiffe_id: String,
+}
+
+#[async_trait::async_trait]
+impl ateapimock::Handler for CustomSpiffeIngressHandler {
+	async fn resume_actor(
+		&mut self,
+		_request: &protos::ateapi::ResumeActorRequest,
+	) -> Result<ResumeActorResponse, tonic::Status> {
+		Ok(ResumeActorResponse {
+			actor: Some(Actor {
+				metadata: Some(ResourceMetadata {
+					uid: ACTOR_UID.to_owned(),
+					..Default::default()
+				}),
+				status: Some(ActorStatus {
+					state: ActorState::Running as i32,
+					worker_assignment: Some(protos::ateapi::WorkerAssignment {
+						worker_pod_ips: vec![self.pod_ip.clone()],
+						worker_spiffe_id: self.worker_spiffe_id.clone(),
+					}),
+				}),
+			}),
+			resumed: false,
+		})
+	}
+}
+
+fn sign_spiffe_leaf(
+	issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+	uri: &str,
+	eku: rcgen::ExtendedKeyUsagePurpose,
+) -> (Vec<u8>, Vec<u8>) {
+	let key = rcgen::KeyPair::generate().unwrap();
+	let mut params = rcgen::CertificateParams::default();
+	params.is_ca = rcgen::IsCa::NoCa;
+	params.extended_key_usages = vec![eku];
+	params
+		.subject_alt_names
+		.push(rcgen::SanType::URI(uri.try_into().unwrap()));
+	let cert = params.signed_by(&key, issuer).unwrap();
+	(cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+}
+
+fn mtls_server_acceptor(
+	ca_pem: &[u8],
+	server_cert_pem: &[u8],
+	server_key_pem: &[u8],
+) -> tokio_rustls::TlsAcceptor {
+	use rustls_pki_types::pem::PemObject;
+	use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+	let mut roots = rustls::RootCertStore::empty();
+	let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
+		.collect::<Result<Vec<_>, _>>()
+		.unwrap();
+	roots.add_parsable_certificates(ca_certs);
+	let provider = agentgateway::transport::tls::provider();
+	let client_verifier =
+		rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+			.build()
+			.unwrap();
+	let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(server_cert_pem)
+		.collect::<Result<Vec<_>, _>>()
+		.unwrap();
+	let key = PrivateKeyDer::from_pem_slice(server_key_pem).unwrap();
+	let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+		.with_protocol_versions(agentgateway::transport::tls::ALL_TLS_VERSIONS)
+		.unwrap()
+		.with_client_cert_verifier(client_verifier)
+		.with_single_cert(certs, key)
+		.unwrap();
+	tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg))
+}
+
+async fn spawn_tls_atunnel_mock(
+	actor_address: SocketAddr,
+	ca_pem: &[u8],
+	server_cert_pem: &[u8],
+	server_key_pem: &[u8],
+) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+	let acceptor = mtls_server_acceptor(ca_pem, server_cert_pem, server_key_pem);
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let connections = Arc::new(AtomicUsize::new(0));
+	let task_connections = connections.clone();
+	let task = tokio::spawn(async move {
+		while let Ok((stream, _)) = listener.accept().await {
+			task_connections.fetch_add(1, Ordering::Relaxed);
+			let Ok(mut tls) = acceptor.accept(stream).await else {
+				continue;
+			};
+			let mut request = Vec::new();
+			let mut chunk = [0; 1024];
+			let mut ok = false;
+			while let Ok(n) = tls.read(&mut chunk).await {
+				if n == 0 {
+					break;
+				}
+				request.extend_from_slice(&chunk[..n]);
+				if request.windows(4).any(|w| w == b"\r\n\r\n") {
+					ok = true;
+					break;
+				}
+			}
+			if !ok {
+				continue;
+			}
+			let _ = tls
+				.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+				.await;
+			if let Ok(mut upstream) = TcpStream::connect(actor_address).await {
+				let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
+			}
+		}
+	});
+	(addr, connections, task)
+}
+
+#[tokio::test]
+async fn actor_ingress_verifies_worker_spiffe_san_over_backend_tunnel() {
+	let actor = simple_mock().await;
+	let actor_address = *actor.address();
+
+	let ca_key = rcgen::KeyPair::generate().unwrap();
+	let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+	let ca_pem = ca_cert.pem().into_bytes();
+	let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+	let (client_cert_pem, client_key_pem) = sign_spiffe_leaf(
+		&issuer,
+		"spiffe://cluster.local/ns/ate-system/sa/atenet-router",
+		rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+	);
+
+	let worker_sa_id = "spiffe://cluster.local/ns/ate-system/sa/ateworker";
+	let worker_pod_id = "spiffe://cluster.local/ns/ate-system/pod/worker-1";
+	let attacker_id = "spiffe://cluster.local/ns/default/sa/attacker";
+
+	for (
+		name,
+		presented_id,
+		expected_id,
+		insecure,
+		insecure_host,
+		static_sans,
+		want_status,
+		want_zero_dials,
+	) in [
+		(
+			"matching ns/sa SPIFFE ID succeeds without insecureHost",
+			worker_sa_id,
+			worker_sa_id,
+			false,
+			false,
+			None,
+			StatusCode::OK,
+			false,
+		),
+		(
+			"matching pod-scoped SPIFFE ID succeeds",
+			worker_pod_id,
+			worker_pod_id,
+			false,
+			false,
+			None,
+			StatusCode::OK,
+			false,
+		),
+		(
+			"wrong SPIFFE ID signed by same CA is rejected",
+			attacker_id,
+			worker_sa_id,
+			false,
+			false,
+			None,
+			StatusCode::SERVICE_UNAVAILABLE,
+			false,
+		),
+		(
+			"insecureHost on base backendTLS still rejects wrong SPIFFE ID",
+			attacker_id,
+			worker_sa_id,
+			false,
+			true,
+			None,
+			StatusCode::SERVICE_UNAVAILABLE,
+			false,
+		),
+		(
+			"insecureHost on base backendTLS still accepts matching SPIFFE ID",
+			worker_sa_id,
+			worker_sa_id,
+			false,
+			true,
+			None,
+			StatusCode::OK,
+			false,
+		),
+		(
+			"static subjectAltNames allowlist rejecting worker SPIFFE ID fails before dialing",
+			worker_sa_id,
+			worker_sa_id,
+			false,
+			false,
+			Some(vec![worker_pod_id.to_owned()]),
+			StatusCode::SERVICE_UNAVAILABLE,
+			true,
+		),
+		(
+			"insecure backendTLS fails closed before dialing",
+			worker_sa_id,
+			worker_sa_id,
+			true,
+			false,
+			None,
+			StatusCode::SERVICE_UNAVAILABLE,
+			true,
+		),
+	] {
+		let (server_cert_pem, server_key_pem) = sign_spiffe_leaf(
+			&issuer,
+			presented_id,
+			rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+		);
+		let (atunnel_addr, connections, atunnel_task) =
+			spawn_tls_atunnel_mock(actor_address, &ca_pem, &server_cert_pem, &server_key_pem).await;
+
+		let api = ateapimock::AteApiMock::new({
+			let pod_ip = atunnel_addr.ip().to_string();
+			let expected_id = expected_id.to_owned();
+			move || CustomSpiffeIngressHandler {
+				pod_ip: pod_ip.clone(),
+				worker_spiffe_id: expected_id.clone(),
+			}
+		})
+		.spawn()
+		.await;
+
+		let backend_tls = agentgateway::http::backendtls::ResolvedBackendTLS {
+			cert: Some(client_cert_pem.clone()),
+			key: Some(client_key_pem.clone()),
+			root: Some(ca_pem.clone()),
+			insecure,
+			insecure_host,
+			subject_alt_names: static_sans,
+			..Default::default()
+		}
+		.try_into()
+		.unwrap();
+
+		let dynamic_backend = Backend::Dynamic(ResourceName::new("dynamic".into(), "".into()), None);
+		let dynamic_name = dynamic_backend.name();
+		let dynamic = BackendWithPolicies {
+			backend: dynamic_backend,
+			inline_policies: vec![BackendTrafficPolicy::Tunnel(backend::Tunnel {
+				proxy: Arc::new(SimpleBackendReference::Backend(dynamic_name)),
+				mode: backend::TunnelMode::Connect,
+				policies: vec![BackendTrafficPolicy::BackendTLS(backend_tls)],
+			})],
+		};
+
+		let mut gateway = setup_proxy_test("{}")
+			.unwrap()
+			.with_raw_backend(dynamic)
+			.with_bind(simple_bind())
+			.with_route(basic_named_route(strng::literal!("/dynamic")));
+		gateway
+			.attach_route_policy(json!({
+				"substrateIngress": {
+					"host": api.address.to_string(),
+					"connectTargetPort": atunnel_addr.port(),
+				}
+			}))
+			.await;
+
+		let response = send_request_headers(
+			gateway.serve_http("bind".into()),
+			Method::GET,
+			"http://application.example/",
+			&[("ate-target-actor", "demo/my-actor")],
+		)
+		.await;
+		assert_eq!(response.status(), want_status, "case: {name}");
+		if want_zero_dials {
+			assert_eq!(
+				connections.load(Ordering::Relaxed),
+				0,
+				"case {name} must fail before dialing atunnel"
+			);
+		}
+		atunnel_task.abort();
+	}
+}
+
+#[tokio::test]
+async fn actor_ingress_stale_assignment_retry_verifies_new_worker_spiffe_san() {
+	#[derive(Clone)]
+	struct RotatingWorkerHandler {
+		calls: Arc<AtomicUsize>,
+		first_ip: String,
+		first_spiffe_id: String,
+		second_ip: String,
+		second_spiffe_id: String,
+	}
+
+	#[async_trait::async_trait]
+	impl ateapimock::Handler for RotatingWorkerHandler {
+		async fn resume_actor(
+			&mut self,
+			_request: &protos::ateapi::ResumeActorRequest,
+		) -> Result<ResumeActorResponse, tonic::Status> {
+			let call = self.calls.fetch_add(1, Ordering::Relaxed);
+			let (ip, spiffe_id) = if call == 0 {
+				(self.first_ip.clone(), self.first_spiffe_id.clone())
+			} else {
+				(self.second_ip.clone(), self.second_spiffe_id.clone())
+			};
+			Ok(ResumeActorResponse {
+				actor: Some(Actor {
+					metadata: Some(ResourceMetadata {
+						uid: ACTOR_UID.to_owned(),
+						..Default::default()
+					}),
+					status: Some(ActorStatus {
+						state: ActorState::Running as i32,
+						worker_assignment: Some(protos::ateapi::WorkerAssignment {
+							worker_pod_ips: vec![ip],
+							worker_spiffe_id: spiffe_id,
+						}),
+					}),
+				}),
+				resumed: false,
+			})
+		}
+	}
+
+	let actor = simple_mock().await;
+	let actor_address = *actor.address();
+
+	let ca_key = rcgen::KeyPair::generate().unwrap();
+	let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+	let ca_pem = ca_cert.pem().into_bytes();
+	let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+	let (client_cert_pem, client_key_pem) = sign_spiffe_leaf(
+		&issuer,
+		"spiffe://cluster.local/ns/ate-system/sa/atenet-router",
+		rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+	);
+	let worker1_id = "spiffe://cluster.local/ns/ns-a/sa/worker-1";
+	let worker2_id = "spiffe://cluster.local/ns/ns-b/sa/worker-2";
+
+	let (cert1, key1) = sign_spiffe_leaf(
+		&issuer,
+		worker1_id,
+		rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+	);
+	let (cert2, key2) = sign_spiffe_leaf(
+		&issuer,
+		worker2_id,
+		rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+	);
+
+	// One listener serves cert1 with 421 on connection 1, and cert2 with 200 on connection 2,
+	// simulating an IP reused by a worker with a different SPIFFE ID on the same IP:port.
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let atunnel_addr = listener.local_addr().unwrap();
+	let acceptor1 = mtls_server_acceptor(&ca_pem, &cert1, &key1);
+	let acceptor2 = mtls_server_acceptor(&ca_pem, &cert2, &key2);
+	let atunnel_task = tokio::spawn(async move {
+		for (idx, acceptor) in [(0, acceptor1), (1, acceptor2)] {
+			let Ok((stream, _)) = listener.accept().await else {
+				break;
+			};
+			let Ok(mut tls) = acceptor.accept(stream).await else {
+				continue;
+			};
+			let mut request = Vec::new();
+			let mut chunk = [0; 1024];
+			while let Ok(n) = tls.read(&mut chunk).await {
+				if n == 0 {
+					break;
+				}
+				request.extend_from_slice(&chunk[..n]);
+				if request.windows(4).any(|w| w == b"\r\n\r\n") {
+					break;
+				}
+			}
+			if idx == 0 {
+				let _ = tls
+					.write_all(b"HTTP/1.1 421 Misdirected Request\r\nx-ate-assignment-stale: true\r\n\r\n")
+					.await;
+			} else {
+				let _ = tls
+					.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+					.await;
+				if let Ok(mut upstream) = TcpStream::connect(actor_address).await {
+					let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
+				}
+			}
+		}
+	});
+
+	let calls = Arc::new(AtomicUsize::new(0));
+	let api = ateapimock::AteApiMock::new({
+		let calls = calls.clone();
+		let ip = atunnel_addr.ip().to_string();
+		move || RotatingWorkerHandler {
+			calls: calls.clone(),
+			first_ip: ip.clone(),
+			first_spiffe_id: worker1_id.to_owned(),
+			second_ip: ip.clone(),
+			second_spiffe_id: worker2_id.to_owned(),
+		}
+	})
+	.spawn()
+	.await;
+
+	let backend_tls = agentgateway::http::backendtls::ResolvedBackendTLS {
+		cert: Some(client_cert_pem),
+		key: Some(client_key_pem),
+		root: Some(ca_pem),
+		..Default::default()
+	}
+	.try_into()
+	.unwrap();
+
+	let dynamic_backend = Backend::Dynamic(ResourceName::new("dynamic".into(), "".into()), None);
+	let dynamic_name = dynamic_backend.name();
+	let dynamic = BackendWithPolicies {
+		backend: dynamic_backend,
+		inline_policies: vec![BackendTrafficPolicy::Tunnel(backend::Tunnel {
+			proxy: Arc::new(SimpleBackendReference::Backend(dynamic_name)),
+			mode: backend::TunnelMode::Connect,
+			policies: vec![BackendTrafficPolicy::BackendTLS(backend_tls)],
+		})],
+	};
+
+	let mut gateway = setup_proxy_test("{}")
+		.unwrap()
+		.with_raw_backend(dynamic)
+		.with_bind(simple_bind())
+		.with_route(basic_named_route(strng::literal!("/dynamic")));
+	gateway
+		.attach_route_policy(json!({
+			"substrateIngress": {
+				"host": api.address.to_string(),
+				"connectTargetPort": atunnel_addr.port(),
+			}
+		}))
+		.await;
+
+	let response = send_request_headers(
+		gateway.serve_http("bind".into()),
+		Method::GET,
+		"http://application.example/",
+		&[("ate-target-actor", "demo/my-actor")],
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::OK);
+	assert_eq!(calls.load(Ordering::Relaxed), 2);
+	atunnel_task.abort();
+}
+
+#[tokio::test]
+async fn actor_ingress_does_not_reuse_pooled_connection_across_worker_spiffe_ids() {
+	#[derive(Clone)]
+	struct SwitchingSpiffeHandler {
+		calls: Arc<AtomicUsize>,
+		ip: String,
+		first_spiffe_id: String,
+		second_spiffe_id: String,
+	}
+
+	#[async_trait::async_trait]
+	impl ateapimock::Handler for SwitchingSpiffeHandler {
+		async fn resume_actor(
+			&mut self,
+			_request: &protos::ateapi::ResumeActorRequest,
+		) -> Result<ResumeActorResponse, tonic::Status> {
+			let call = self.calls.fetch_add(1, Ordering::Relaxed);
+			let spiffe_id = if call == 0 {
+				self.first_spiffe_id.clone()
+			} else {
+				self.second_spiffe_id.clone()
+			};
+			Ok(ResumeActorResponse {
+				actor: Some(Actor {
+					metadata: Some(ResourceMetadata {
+						uid: ACTOR_UID.to_owned(),
+						..Default::default()
+					}),
+					status: Some(ActorStatus {
+						state: ActorState::Running as i32,
+						worker_assignment: Some(protos::ateapi::WorkerAssignment {
+							worker_pod_ips: vec![self.ip.clone()],
+							worker_spiffe_id: spiffe_id,
+						}),
+					}),
+				}),
+				resumed: false,
+			})
+		}
+	}
+
+	let actor = simple_mock().await;
+	let actor_address = *actor.address();
+
+	let ca_key = rcgen::KeyPair::generate().unwrap();
+	let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+	let ca_pem = ca_cert.pem().into_bytes();
+	let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+	let (client_cert_pem, client_key_pem) = sign_spiffe_leaf(
+		&issuer,
+		"spiffe://cluster.local/ns/ate-system/sa/atenet-router",
+		rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+	);
+	let worker1_id = "spiffe://cluster.local/ns/ns-a/sa/worker-1";
+	let worker2_id = "spiffe://cluster.local/ns/ns-b/sa/worker-2";
+	let (cert1, key1) = sign_spiffe_leaf(
+		&issuer,
+		worker1_id,
+		rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+	);
+	let (cert2, key2) = sign_spiffe_leaf(
+		&issuer,
+		worker2_id,
+		rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+	);
+
+	// Connection 1 succeeds (200 OK) with cert1 and stays alive in the idle pool.
+	// Connection 2 on the same IP:port serves cert1 again, which must be rejected when
+	// ResumeActor switches to worker2_id (proving neither the idle pool nor TLS resumption
+	// bypassed worker2_id verification).
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let atunnel_addr = listener.local_addr().unwrap();
+	let acceptor1 = mtls_server_acceptor(&ca_pem, &cert1, &key1);
+	let acceptor2 = mtls_server_acceptor(&ca_pem, &cert2, &key2);
+	let accepted = Arc::new(AtomicUsize::new(0));
+	let task_accepted = accepted.clone();
+	let atunnel_task = tokio::spawn(async move {
+		for acceptor in [acceptor1.clone(), acceptor1, acceptor2] {
+			let Ok((stream, _)) = listener.accept().await else {
+				break;
+			};
+			task_accepted.fetch_add(1, Ordering::Relaxed);
+			tokio::spawn(async move {
+				let Ok(mut tls) = acceptor.accept(stream).await else {
+					return;
+				};
+				let mut request = Vec::new();
+				let mut chunk = [0; 1024];
+				while let Ok(n) = tls.read(&mut chunk).await {
+					if n == 0 {
+						return;
+					}
+					request.extend_from_slice(&chunk[..n]);
+					if request.windows(4).any(|w| w == b"\r\n\r\n") {
+						break;
+					}
+				}
+				let _ = tls
+					.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+					.await;
+				if let Ok(mut upstream) = TcpStream::connect(actor_address).await {
+					let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
+				}
+			});
+		}
+	});
+
+	let calls = Arc::new(AtomicUsize::new(0));
+	let api = ateapimock::AteApiMock::new({
+		let calls = calls.clone();
+		let ip = atunnel_addr.ip().to_string();
+		move || SwitchingSpiffeHandler {
+			calls: calls.clone(),
+			ip: ip.clone(),
+			first_spiffe_id: worker1_id.to_owned(),
+			second_spiffe_id: worker2_id.to_owned(),
+		}
+	})
+	.spawn()
+	.await;
+
+	let backend_tls = agentgateway::http::backendtls::ResolvedBackendTLS {
+		cert: Some(client_cert_pem),
+		key: Some(client_key_pem),
+		root: Some(ca_pem),
+		..Default::default()
+	}
+	.try_into()
+	.unwrap();
+
+	let dynamic_backend = Backend::Dynamic(ResourceName::new("dynamic".into(), "".into()), None);
+	let dynamic_name = dynamic_backend.name();
+	let dynamic = BackendWithPolicies {
+		backend: dynamic_backend,
+		inline_policies: vec![BackendTrafficPolicy::Tunnel(backend::Tunnel {
+			proxy: Arc::new(SimpleBackendReference::Backend(dynamic_name)),
+			mode: backend::TunnelMode::Connect,
+			policies: vec![BackendTrafficPolicy::BackendTLS(backend_tls)],
+		})],
+	};
+
+	let mut gateway = setup_proxy_test("{}")
+		.unwrap()
+		.with_raw_backend(dynamic)
+		.with_bind(simple_bind())
+		.with_route(basic_named_route(strng::literal!("/dynamic")));
+	gateway
+		.attach_route_policy(json!({
+			"substrateIngress": {
+				"host": api.address.to_string(),
+				"connectTargetPort": atunnel_addr.port(),
+				"cacheTtl": "0s",
+			}
+		}))
+		.await;
+
+	let client = gateway.serve_http("bind".into());
+	// Request 1: worker1_id + cert1 -> 200 OK (connection enters idle pool).
+	let resp1 = send_request_headers(
+		client.clone(),
+		Method::GET,
+		"http://application.example/",
+		&[("ate-target-actor", "demo/my-actor")],
+	)
+	.await;
+	assert_eq!(resp1.status(), StatusCode::OK);
+	assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+	// Request 2: worker2_id + cert1 -> must NOT reuse idle pool or TLS session; rejected (503).
+	let resp2 = send_request_headers(
+		client.clone(),
+		Method::GET,
+		"http://application.example/",
+		&[("ate-target-actor", "demo/my-actor")],
+	)
+	.await;
+	assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
+	// Request 3: worker2_id + cert2 -> opens fresh mTLS connection and succeeds (200 OK).
+	let resp3 = send_request_headers(
+		client,
+		Method::GET,
+		"http://application.example/",
+		&[("ate-target-actor", "demo/my-actor")],
+	)
+	.await;
+	assert_eq!(resp3.status(), StatusCode::OK);
+	assert_eq!(accepted.load(Ordering::Relaxed), 3);
+	atunnel_task.abort();
+}
+
 fn actor_certificate(uri: &str) -> String {
 	let mut params = rcgen::CertificateParams::default();
 	params

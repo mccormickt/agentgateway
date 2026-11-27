@@ -23,7 +23,8 @@ use types::discovery::*;
 use crate::cel::{BackendContext, RequestTime};
 use crate::client::{ApplicationTransport, HboneHeaders, HboneSourceRole, Transport};
 use crate::http::backendtls::{
-	BackendTLS, BackendTLSSource, SpiffeBackendTLS, VersionedBackendTLS,
+	BackendTLS, BackendTLSSource, ExpectedIdentities, ExpectedPeerIdentities, SpiffeBackendTLS,
+	VersionedBackendTLS,
 };
 use crate::http::buffer::Buffer;
 use crate::http::ext_proc::{ExtProcRequest, InferenceRoutingDestinationMode};
@@ -1380,13 +1381,14 @@ impl HTTPProxy {
 		response_policies: &mut ResponsePolicies,
 		req: &mut Request,
 	) -> Result<Response, ProxyError> {
-		let backend_call = build_connect_backend_call(
+		let mut backend_call = Box::pin(build_connect_backend_call(
 			self.inputs.as_ref(),
 			&selected_backend.backend.backend,
 			backend_policies,
 			log,
 			req,
-		)?;
+		))
+		.await?;
 		let backend_info = auth::BackendInfo {
 			target: selected_backend.backend.backend.target(),
 			call_target: backend_call.target.clone(),
@@ -1409,6 +1411,7 @@ impl HTTPProxy {
 			)
 			.await?;
 		}
+		configure_tunnel_backend_call(&self.inputs, req, &mut backend_call)?;
 		log.endpoint = Some(backend_call.target.clone());
 		log.request_snapshot = snapshot_connect_request(log, req).map(Arc::new);
 
@@ -1920,23 +1923,75 @@ fn resolve_backend_tls(
 	inputs: &ProxyInputs,
 	backend_tls: BackendTLS,
 	http_version_override: Option<::http::Version>,
+	expected_sans: &[Strng],
 ) -> Result<VersionedBackendTLS, ProxyError> {
+	if !expected_sans.is_empty() && backend_tls.metadata.insecure {
+		return Err(ProxyError::Processing(anyhow!(
+			"backend TLS 'insecure' cannot be used with expected peer SAN verification"
+		)));
+	}
 	match &backend_tls.source {
-		BackendTLSSource::Static(per_alpn_config) => Ok(VersionedBackendTLS {
-			hostname_override: backend_tls.hostname_override.clone(),
-			config: per_alpn_config.config_for(http_version_override),
-			expected_identities: None,
-			peer_identity_mode: transport::tls::PeerIdentityMode::Istio,
-		}),
+		BackendTLSSource::Static(per_alpn_config) => {
+			let (config, roots) = per_alpn_config.config_and_roots_for(http_version_override);
+			let expected_identities = if expected_sans.is_empty() {
+				None
+			} else {
+				if let Some(allowed) = &backend_tls.metadata.subject_alt_names
+					&& !allowed.is_empty()
+					&& expected_sans
+						.iter()
+						.any(|san| !allowed.iter().any(|a| a == san.as_str()))
+				{
+					return Err(ProxyError::Processing(anyhow!(
+						"expected peer SAN is not allowed by backend TLS subjectAltNames"
+					)));
+				}
+				let sans = expected_sans
+					.iter()
+					.map(|san| transport::tls::ExtendedServerName::try_from(san.to_string()))
+					.collect::<Result<Vec<_>, _>>()
+					.map_err(|e| ProxyError::Processing(anyhow!("invalid expected peer SAN: {e}")))?;
+				Some(ExpectedIdentities {
+					roots,
+					identities: ExpectedPeerIdentities::SubjectAltNames(Arc::from(sans)),
+				})
+			};
+			let peer_identity_mode = if expected_identities.is_some() {
+				transport::tls::PeerIdentityMode::Spiffe
+			} else {
+				transport::tls::PeerIdentityMode::Istio
+			};
+			Ok(VersionedBackendTLS {
+				hostname_override: backend_tls.hostname_override.clone(),
+				config,
+				expected_identities,
+				peer_identity_mode,
+			})
+		},
 		BackendTLSSource::Spiffe(spiffe_tls) => {
 			let spiffe = inputs.spiffe.as_ref().ok_or_else(|| {
 				ProxyError::Processing(anyhow!(
 					"backend TLS is configured for SPIFFE, but SPIFFE is not enabled; set config.spiffe.endpoint"
 				))
 			})?;
+			let verify_sans = if expected_sans.is_empty() {
+				spiffe_tls.verify_sans.clone()
+			} else {
+				let expected: Vec<String> = expected_sans.iter().map(ToString::to_string).collect();
+				if !spiffe_tls.verify_sans.is_empty()
+					&& expected
+						.iter()
+						.any(|san| !spiffe_tls.verify_sans.contains(san))
+				{
+					return Err(ProxyError::Processing(anyhow!(
+						"expected peer SAN is not allowed by backend TLS verify_sans"
+					)));
+				}
+				expected
+			};
 			let alpns = spiffe_backend_alpns(spiffe_tls, http_version_override);
 			let config = spiffe
-				.client_config(alpns, spiffe_tls.verify_sans.clone())
+				.client_config(alpns, verify_sans)
 				.map_err(|e| ProxyError::Processing(anyhow!("SPIFFE backend TLS: {e}")))?;
 			Ok(VersionedBackendTLS {
 				hostname_override: backend_tls.hostname_override.clone(),
@@ -1960,7 +2015,14 @@ pub async fn build_transport(
 	backend_http_version_override: Option<::http::Version>,
 ) -> Result<Transport, ProxyError> {
 	let backend_tls = backend_tls
-		.map(|btls| resolve_backend_tls(inputs, btls, backend_http_version_override))
+		.map(|btls| {
+			resolve_backend_tls(
+				inputs,
+				btls,
+				backend_http_version_override,
+				&backend_call.expected_sans,
+			)
+		})
 		.transpose()?;
 	let app_transport = if let Some(tls) = backend_tls {
 		ApplicationTransport::Tls(tls)
@@ -2283,7 +2345,14 @@ fn configure_tunnel_backend_call(
 	req: &mut Request,
 	backend_call: &mut BackendCall,
 ) -> Result<(), ProxyError> {
+	let substrate_worker_spiffe_id = req
+		.extensions()
+		.get::<http::substrate::SubstrateRequestState>()
+		.and_then(|state| state.worker_spiffe_id().cloned());
 	let Some(tunnel) = backend_call.backend_policies.tunnel.clone() else {
+		if let Some(spiffe_id) = substrate_worker_spiffe_id {
+			backend_call.expected_sans = vec![spiffe_id];
+		}
 		return Ok(());
 	};
 	if let Some(state) = req
@@ -2305,7 +2374,11 @@ fn configure_tunnel_backend_call(
 			state.target_actor_header(),
 		)];
 	}
-	backend_call.set_tunnel_proxy(resolve_tunnel_backend_call(inputs, &tunnel, req)?);
+	let mut tunnel_call = resolve_tunnel_backend_call(inputs, &tunnel, req)?;
+	if let Some(spiffe_id) = substrate_worker_spiffe_id {
+		tunnel_call.expected_sans = vec![spiffe_id];
+	}
+	backend_call.set_tunnel_proxy(tunnel_call);
 	Ok(())
 }
 
@@ -3465,13 +3538,25 @@ fn connect_authority_target(req: &Request) -> Result<Target, ProxyError> {
 	Ok(Target::from((authority.host(), port)))
 }
 
-fn build_connect_backend_call(
+#[allow(clippy::result_large_err)]
+async fn build_connect_backend_call(
 	inputs: &ProxyInputs,
 	backend: &Backend,
 	policies: Arc<BackendPolicies>,
 	log: &mut RequestLog,
-	req: &Request,
+	req: &mut Request,
 ) -> Result<BackendCall, ProxyError> {
+	let substrate_selection = Box::pin(handle_substrate_backend_selection(req, backend)).await;
+	if let Some(state) = req
+		.extensions()
+		.get::<http::substrate::SubstrateRequestState>()
+	{
+		log.ate_router_resume = Some(state.resume());
+		log.ate_actor_uid = state.actor_uid();
+		log.ate_router_route_duration = Some(state.route_duration());
+		log.ate_router_outcome = state.route_outcome();
+	}
+	substrate_selection?;
 	match backend {
 		Backend::Service(svc, port) => {
 			let mut maybe_log = Some(log);
@@ -3546,6 +3631,7 @@ pub fn build_service_call(
 			transport_override: None,
 			hbone_port: agent_hbone::DEFAULT_HBONE_PORT,
 			connect_headers: vec![],
+			expected_sans: vec![],
 			advanced_routing: None,
 			backend_policies,
 			tunnel_proxy: None,
@@ -3731,6 +3817,7 @@ pub fn build_service_call(
 		transport_override,
 		hbone_port,
 		connect_headers: vec![],
+		expected_sans: vec![],
 		advanced_routing: BackendCallAdvancedRouting::new(network_gateway, waypoint),
 		backend_policies,
 		tunnel_proxy: None,
@@ -5035,6 +5122,7 @@ pub struct BackendCall {
 	pub transport_override: Option<(InboundProtocol, Vec<Identity>)>,
 	pub hbone_port: u16,
 	connect_headers: Vec<(HeaderName, HeaderValue)>,
+	expected_sans: Vec<Strng>,
 	advanced_routing: Option<Box<BackendCallAdvancedRouting>>,
 	pub backend_policies: Arc<BackendPolicies>,
 	tunnel_proxy: Option<Box<BackendCall>>,
@@ -5058,6 +5146,7 @@ impl BackendCall {
 			transport_override: None,
 			hbone_port: agent_hbone::DEFAULT_HBONE_PORT,
 			connect_headers: vec![],
+			expected_sans: vec![],
 			advanced_routing: None,
 			backend_policies,
 			tunnel_proxy: None,
