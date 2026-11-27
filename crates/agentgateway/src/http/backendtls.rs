@@ -23,18 +23,42 @@ pub static SYSTEM_TRUST: Lazy<BackendTLS> =
 #[derive(Debug)]
 struct PerAlpnConfigData {
 	config: Arc<ClientConfig>,
+	roots: Arc<RootCertStore>,
 	allow_custom_alpn: bool,
 	h1: OnceLock<Arc<ClientConfig>>,
 	h2: OnceLock<Arc<ClientConfig>>,
 }
 
 impl PerAlpnConfigData {
-	fn new(config: Arc<ClientConfig>, allow_custom_alpn: bool) -> Self {
+	fn new(config: Arc<ClientConfig>, roots: Arc<RootCertStore>, allow_custom_alpn: bool) -> Self {
 		Self {
 			config,
+			roots,
 			allow_custom_alpn,
 			h1: OnceLock::new(),
 			h2: OnceLock::new(),
+		}
+	}
+
+	fn config_for(&self, version_override: Option<http::Version>) -> Arc<ClientConfig> {
+		match version_override {
+			Some(http::Version::HTTP_11) if self.allow_custom_alpn => self
+				.h1
+				.get_or_init(|| {
+					let mut nc = Arc::unwrap_or_clone(self.config.clone());
+					nc.alpn_protocols = vec![b"http/1.1".to_vec()];
+					Arc::new(nc)
+				})
+				.clone(),
+			Some(http::Version::HTTP_2) if self.allow_custom_alpn => self
+				.h2
+				.get_or_init(|| {
+					let mut nc = Arc::unwrap_or_clone(self.config.clone());
+					nc.alpn_protocols = vec![b"h2".to_vec()];
+					Arc::new(nc)
+				})
+				.clone(),
+			_ => self.config.clone(),
 		}
 	}
 }
@@ -60,16 +84,26 @@ impl Drop for WatcherHandle {
 fn store_into(
 	data: &ArcSwap<PerAlpnConfigData>,
 	config: Arc<ClientConfig>,
+	roots: Arc<RootCertStore>,
 	allow_custom_alpn: bool,
 ) {
-	data.store(Arc::new(PerAlpnConfigData::new(config, allow_custom_alpn)));
+	data.store(Arc::new(PerAlpnConfigData::new(
+		config,
+		roots,
+		allow_custom_alpn,
+	)));
 }
 
 impl PerAlpnConfig {
-	pub fn new(config: Arc<ClientConfig>, allow_custom_alpn: bool) -> Self {
+	pub fn new(
+		config: Arc<ClientConfig>,
+		roots: Arc<RootCertStore>,
+		allow_custom_alpn: bool,
+	) -> Self {
 		Self {
 			data: Arc::new(ArcSwap::new(Arc::new(PerAlpnConfigData::new(
 				config,
+				roots,
 				allow_custom_alpn,
 			)))),
 			watcher: None,
@@ -92,26 +126,15 @@ impl PerAlpnConfig {
 	}
 
 	pub fn config_for(&self, version_override: Option<http::Version>) -> Arc<ClientConfig> {
+		self.data.load().config_for(version_override)
+	}
+
+	pub fn config_and_roots_for(
+		&self,
+		version_override: Option<http::Version>,
+	) -> (Arc<ClientConfig>, Arc<RootCertStore>) {
 		let data = self.data.load();
-		match version_override {
-			Some(http::Version::HTTP_11) if data.allow_custom_alpn => data
-				.h1
-				.get_or_init(|| {
-					let mut nc = Arc::unwrap_or_clone(data.config.clone());
-					nc.alpn_protocols = vec![b"http/1.1".to_vec()];
-					Arc::new(nc)
-				})
-				.clone(),
-			Some(http::Version::HTTP_2) if data.allow_custom_alpn => data
-				.h2
-				.get_or_init(|| {
-					let mut nc = Arc::unwrap_or_clone(data.config.clone());
-					nc.alpn_protocols = vec![b"h2".to_vec()];
-					Arc::new(nc)
-				})
-				.clone(),
-			_ => data.config.clone(),
-		}
+		(data.config_for(version_override), data.roots.clone())
 	}
 }
 
@@ -178,7 +201,13 @@ pub struct VersionedBackendTLS {
 #[derive(Debug, Clone)]
 pub struct ExpectedIdentities {
 	pub roots: Arc<RootCertStore>,
-	pub identities: Vec<Identity>,
+	pub identities: ExpectedPeerIdentities,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub enum ExpectedPeerIdentities {
+	Istio(Vec<Identity>),
+	SubjectAltNames(Arc<[tls::ExtendedServerName]>),
 }
 
 impl VersionedBackendTLS {
@@ -187,12 +216,20 @@ impl VersionedBackendTLS {
 		let Some(expected) = &self.expected_identities else {
 			return self.config.clone();
 		};
-		let mut cc = ClientConfig::clone(&self.config);
-		cc.dangerous()
-			.set_certificate_verifier(Arc::new(tls::identity::IdentityVerifier {
+		let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match &expected.identities {
+			ExpectedPeerIdentities::Istio(identities) => Arc::new(tls::identity::IdentityVerifier {
 				roots: expected.roots.clone(),
-				identity: expected.identities.clone(),
-			}));
+				identity: identities.clone(),
+			}),
+			ExpectedPeerIdentities::SubjectAltNames(sans) => Arc::new(
+				tls::insecure::AltHostnameVerifier::new(expected.roots.clone(), sans.as_ref().into()),
+			),
+		};
+		let mut cc = ClientConfig::clone(&self.config);
+		// Disable TLS session resumption so a session cached under a shared
+		// IP or hostname cannot skip per-connection identity verification.
+		cc.resumption = rustls::client::Resumption::disabled();
+		cc.dangerous().set_certificate_verifier(verifier);
 		Arc::new(cc)
 	}
 }
@@ -204,6 +241,7 @@ impl std::hash::Hash for VersionedBackendTLS {
 		// Hash the pointer address
 		Arc::as_ptr(&self.config).hash(state);
 		self.hostname_override.hash(state);
+		self.peer_identity_mode.hash(state);
 		self
 			.expected_identities
 			.as_ref()
@@ -216,6 +254,7 @@ impl PartialEq for VersionedBackendTLS {
 	fn eq(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.config, &other.config)
 			&& self.hostname_override == other.hostname_override
+			&& self.peer_identity_mode == other.peer_identity_mode
 			&& self.expected_identities.as_ref().map(|e| &e.identities)
 				== other.expected_identities.as_ref().map(|e| &e.identities)
 	}
@@ -375,7 +414,7 @@ struct CertMaterial {
 fn build_client_config(
 	material: CertMaterial,
 	settings: &TlsSettings,
-) -> anyhow::Result<(ClientConfig, bool)> {
+) -> anyhow::Result<(ClientConfig, Arc<RootCertStore>, bool)> {
 	let mut roots = rustls::RootCertStore::empty();
 	if let Some(root) = material.root {
 		let certs = CertificateDer::pem_slice_iter(&root).collect::<Result<Vec<_>, _>>()?;
@@ -406,7 +445,8 @@ fn build_client_config(
 	};
 	if settings.insecure_host {
 		let inner =
-			rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider).build()?;
+			rustls::client::WebPkiServerVerifier::builder_with_provider(roots.clone(), provider)
+				.build()?;
 		let verifier = Arc::new(tls::insecure::NoServerNameVerification::new(inner));
 		cc.dangerous().set_certificate_verifier(verifier);
 	} else if settings.insecure {
@@ -420,7 +460,8 @@ fn build_client_config(
 			.collect::<Result<Box<_>, _>>()?;
 		cc.dangerous()
 			.set_certificate_verifier(Arc::new(tls::insecure::AltHostnameVerifier::new(
-				roots, sans,
+				roots.clone(),
+				sans,
 			)));
 	}
 	cc.key_log = transport::tls::key_log();
@@ -430,7 +471,7 @@ fn build_client_config(
 	} else {
 		cc.alpn_protocols = vec![b"h2".into(), b"http/1.1".into()];
 	}
-	Ok((cc, allow_custom_alpn))
+	Ok((cc, roots, allow_custom_alpn))
 }
 
 /// Limits which files file-sourced backend TLS may read, from `config.fileAccess`.
@@ -488,7 +529,7 @@ impl FileSources {
 fn reload_client_config(
 	files: &FileSources,
 	settings: &TlsSettings,
-) -> anyhow::Result<(ClientConfig, bool)> {
+) -> anyhow::Result<(ClientConfig, Arc<RootCertStore>, bool)> {
 	build_client_config(files.read()?, settings)
 }
 
@@ -531,8 +572,8 @@ fn spawn_cert_file_watcher(
 					break;
 				};
 				match reload_client_config(&files, &settings) {
-					Ok((cc, allow_custom_alpn)) => {
-						store_into(&data, Arc::new(cc), allow_custom_alpn);
+					Ok((cc, roots, allow_custom_alpn)) => {
+						store_into(&data, Arc::new(cc), roots, allow_custom_alpn);
 						info!("reloaded backend TLS config after cert/key/root file change");
 					},
 					Err(e) => {
@@ -599,7 +640,7 @@ impl ResolvedBackendTLS {
 				alpn: self.alpn,
 			};
 
-			let (cc, allow_custom_alpn) = if should_watch {
+			let (cc, roots, allow_custom_alpn) = if should_watch {
 				reload_client_config(&files, &settings)?
 			} else {
 				build_client_config(
@@ -611,7 +652,7 @@ impl ResolvedBackendTLS {
 					&settings,
 				)?
 			};
-			let config = PerAlpnConfig::new(Arc::new(cc), allow_custom_alpn);
+			let config = PerAlpnConfig::new(Arc::new(cc), roots, allow_custom_alpn);
 			let config = if should_watch {
 				spawn_cert_file_watcher(&config, files, settings)
 			} else {
@@ -889,6 +930,108 @@ mod hot_reload_tests {
 		assert_eq!(info.root_path.as_deref(), Some("/certs/ca.crt"));
 		assert!(info.cert.is_none() && info.root.is_none());
 		assert!(!info.system_roots);
+	}
+
+	fn ca_and_leaf(uri_san: &str) -> (Vec<u8>, CertificateDer<'static>, Vec<u8>) {
+		let ca_key = KeyPair::generate().unwrap();
+		let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+		ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+		let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+		let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+		let leaf_key = KeyPair::generate().unwrap();
+		let mut leaf_params = CertificateParams::default();
+		leaf_params.is_ca = rcgen::IsCa::NoCa;
+		leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+		leaf_params
+			.subject_alt_names
+			.push(rcgen::SanType::URI(uri_san.try_into().unwrap()));
+		let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+		(
+			ca_cert.pem().into_bytes(),
+			leaf_cert.der().clone(),
+			leaf_key.serialize_pem().into_bytes(),
+		)
+	}
+
+	#[tokio::test]
+	async fn expected_sans_enforces_exact_uri_san_and_separates_pool_keys() {
+		use std::collections::hash_map::DefaultHasher;
+		use std::hash::{Hash, Hasher};
+
+		let worker_a = "spiffe://cluster.local/ns/ate-system/sa/ateworker";
+		let worker_b = "spiffe://cluster.local/ns/default/sa/attacker";
+		let (ca_pem, leaf_a_der, leaf_a_key_pem) = ca_and_leaf(worker_a);
+
+		// Even when insecure_host is enabled on the base policy, expected_sans enforces exact SAN matching.
+		let tls = ResolvedBackendTLS {
+			root: Some(ca_pem),
+			insecure_host: true,
+			..Default::default()
+		}
+		.try_into_with(Default::default())
+		.unwrap();
+		let BackendTLSSource::Static(per_alpn) = &tls.source else {
+			panic!("expected static backend TLS");
+		};
+		let (base_config, roots) = per_alpn.config_and_roots_for(None);
+
+		let make_versioned = |san: &str| VersionedBackendTLS {
+			hostname_override: None,
+			config: base_config.clone(),
+			expected_identities: Some(ExpectedIdentities {
+				roots: roots.clone(),
+				identities: ExpectedPeerIdentities::SubjectAltNames(Arc::from(vec![
+					tls::ExtendedServerName::try_from(san.to_owned()).unwrap(),
+				])),
+			}),
+			peer_identity_mode: tls::PeerIdentityMode::Spiffe,
+		};
+
+		let expect_a = make_versioned(worker_a);
+		let expect_b = make_versioned(worker_b);
+		assert_ne!(expect_a, expect_b);
+		let hash_of = |v: &VersionedBackendTLS| {
+			let mut h = DefaultHasher::new();
+			v.hash(&mut h);
+			h.finish()
+		};
+		assert_ne!(hash_of(&expect_a), hash_of(&expect_b));
+
+		let server_cfg = Arc::new(
+			rustls::ServerConfig::builder_with_provider(transport::tls::provider())
+				.with_protocol_versions(transport::tls::ALL_TLS_VERSIONS)
+				.unwrap()
+				.with_no_client_auth()
+				.with_single_cert(vec![leaf_a_der], parse_key(&leaf_a_key_pem).unwrap())
+				.unwrap(),
+		);
+		let handshake = |client_cfg: Arc<ClientConfig>| {
+			let server_cfg = server_cfg.clone();
+			async move {
+				let (client_io, server_io) = tokio::io::duplex(4096);
+				let server = tokio::spawn(async move {
+					let _ = tokio_rustls::TlsAcceptor::from(server_cfg)
+						.accept(server_io)
+						.await;
+				});
+				let server_name = ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+				let res = tokio_rustls::TlsConnector::from(client_cfg)
+					.connect(server_name, client_io)
+					.await;
+				let _ = server.await;
+				res
+			}
+		};
+
+		assert!(
+			handshake(expect_a.connect_config()).await.is_ok(),
+			"matching SPIFFE URI SAN must verify"
+		);
+		assert!(
+			handshake(expect_b.connect_config()).await.is_err(),
+			"mismatched SPIFFE URI SAN signed by the same CA must be rejected"
+		);
 	}
 }
 

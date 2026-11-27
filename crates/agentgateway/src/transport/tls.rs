@@ -318,7 +318,7 @@ pub async fn accept(conn: Socket, cfg: Arc<ServerConfig>) -> Result<Socket, Erro
 	Ok(Socket::from_tls(ext, counter, stream.into())?)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExtendedServerName {
 	Native(ServerName<'static>),
 
@@ -1168,7 +1168,7 @@ impl fmt::Display for IstioIdentity {
 }
 
 /// How to interpret the peer certificate's SPIFFE identity when extracting [`TlsInfo`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerIdentityMode {
 	/// Parse the peer SVID as an Istio `spiffe://<td>/ns/<ns>/sa/<sa>` identity (populates
 	/// `TlsInfo.identity`), in addition to the raw `spiffe_id`.
